@@ -1,0 +1,58 @@
+; 100BASE-FX 用の PIO プログラム
+;
+; すべて clk_sys = 375MHz (分周なし) で動かし、1 ビット = 3 クロックで扱う。
+; 通信用の 2 つは pio0 (命令メモリ 32 個中 7 個)、1PPS 用の 1 つは pio1 (10 個) で使う。
+
+; ---- 受信サンプリング ----
+; 毎クロック 1 サンプル取り込む。32 個たまると自動で FIFO へ送られ、DMA が運ぶ。
+.program fx_sample
+.wrap_target
+    in pins, 1
+.wrap
+
+; ---- 送信 (NRZI 変換つき) ----
+; 1 = 反転, 0 = そのまま。現在の出力が Low なら low、High なら high のループにいる。
+; どの経路を通っても 1 ビットはちょうど 3 クロックになる。
+; FIFO が空のとき pull noblock は X (全ビット 1) を読み込むので、
+; 送るデータがない間は自動的にアイドル信号になる。
+.program fx_tx
+.side_set 1
+.wrap_target
+low:
+    pull ifempty noblock    side 0
+    out y, 1                side 0
+    jmp !y low              side 0
+high:
+    pull ifempty noblock    side 1
+    out y, 1                side 1
+    jmp !y high             side 1
+.wrap
+
+; ---- 1PPS の時刻測定 (pio1 で使う) ----
+; X を 2 クロックに 1 回ずつ減らし続ける、止まらないカウンタ。1PPS の立ち上がりで
+; その値を FIFO へ送る。CPU の割り込みを使わないので、処理の混み具合に影響されない。
+;   分解能: 2 クロック = 5.33ns
+; どの経路を通っても「2 クロックで 1 減る」ように命令数を揃えてある。
+; ここが崩れると時計が狂うので、命令を足すときは必ず 2 クロック単位で、
+; その中に jmp x-- を 1 つ入れること。
+; jmp x-- は次の命令へ飛ぶだけなので、X が 0 になっても動作は変わらない。
+.program pps_count
+.wrap_target
+low:                        ; 立ち上がりを待つ
+    jmp x-- low1
+low1:
+    jmp pin rise
+.wrap
+rise:                       ; 4 クロックで 2 減らす
+    mov isr, x
+    push noblock
+    jmp x-- rise1
+rise1:
+    jmp x-- high
+public high:                ; 立ち下がりを待つ
+    jmp x-- high1
+high1:
+    jmp pin high
+    jmp x-- fall1
+fall1:
+    jmp low

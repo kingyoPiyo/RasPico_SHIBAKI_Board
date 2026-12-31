@@ -1,0 +1,34 @@
+; fx_capture 用の PIO プログラム (すべて clk_sys = 375MHz, 分周なし)
+
+; 受信サンプリング: 毎クロック 1 サンプル (1 ビットに 3 回)
+.program fx_sample
+.wrap_target
+    in pins, 1
+.wrap
+
+; アイドル信号の送信: NRZI の 1 の連続 = 3 クロックごとに反転 (125Mbaud)
+.program fx_idle
+.wrap_target
+    set pins, 1 [2]
+    set pins, 0 [2]
+.wrap
+
+; フレーム開始の検出: アイドルでは起きない「しばらく変化しない区間」を見つけると
+; IRQ0 を立て、CPU が消すまで停止する。
+.program fx_ssd
+.wrap_target
+restart:
+    set x, 2
+    jmp pin high
+low:
+    jmp pin restart
+    jmp x-- low
+    jmp found
+high:
+    jmp pin high_ok
+    jmp restart
+high_ok:
+    jmp x-- high
+found:
+    irq wait 0          ; CPU が消すまで停止
+.wrap

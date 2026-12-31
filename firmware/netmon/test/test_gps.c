@@ -1,0 +1,85 @@
+// GPS の時計と水晶のずれの計算の PC 上テスト (gps.h)
+//  ずれと雑音のある 1PPS を模擬し、計算結果と真の時刻を比べる。
+//  問題があれば assert で止まり、すべて通れば "gps ok" と表示する。
+// 実行: gcc -I.. test_gps.c -lm -o test_gps && ./test_gps
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include "gps.h"
+
+#define START_US 123456ull          // カウンタの開始時刻
+#define UNIX0 1798700000ll
+
+static double noise(double s) {     // 正規分布の雑音
+    double u = (rand() + 1.0) / (RAND_MAX + 2.0), v = rand() / (double)RAND_MAX;
+    return s * sqrt(-2 * log(u)) * cos(6.283185307 * v);
+}
+
+// 真の時刻 t [s] に対応する Pico の時計 [ns]
+static double ppm;
+static double local_ns(double t) { return 3e9 + t * 1e9 * (1 + ppm * 1e-6); }
+
+// 秒 k の 1PPS。PIO のカウンタ値に直してから、実際の変換を通す
+static void edge(int k, double err_ns) {
+    double t = local_ns(k) + err_ns;
+    uint64_t c = (uint64_t)((t - START_US * 1000.0 + 9) * 3 / 16);
+    gps_pps(pps_count_to_ns(~(uint32_t)c, START_US, (uint64_t)(t / 1000) + 300));
+}
+
+static void rmc(int k, char status) {   // 1PPS の 100ms 後に届く RMC
+    int64_t s = UNIX0 + k;
+    int sod = s % 86400;
+    // UNIX0 は 2026-12-31。このテストは日付をまたがない範囲で使う
+    char l[96];
+    int n = sprintf(l, "$GPRMC,%02d%02d%02d.00,%c,,,,,,,311226,,", sod / 3600, sod / 60 % 60, sod % 60, status);
+    uint8_t sum = 0;
+    for (char *p = l + 1; *p; p++) sum ^= *p;
+    sprintf(l + n, "*%02X", sum);
+    assert(gps_sentence(l, (uint64_t)(local_ns(k + 0.1) / 1000)));
+}
+
+static double clock_err_us(double t) {  // 時計の誤差 [us]
+    return (double)(gps_unix_us((uint64_t)(local_ns(t) / 1000)) - UNIX0 * 1000000) - t * 1e6;
+}
+
+int main(void) {
+    assert(gps_days(2026, 12, 31) * 86400 <= UNIX0 && UNIX0 + 8000 < (gps_days(2026, 12, 31) + 1) * 86400);
+    static const double list[] = { -30, 0, 0.62, 20, 45 };
+    for (int c = 0; c < 5; c++) {
+        ppm = list[c];
+        gps = (gps_t){0};
+        double worst = 0, werr = 0;
+        int k = 1;
+        for (; k <= 300; k++) {
+            edge(k, noise(20)); rmc(k, 'A');
+            if (k > 64) {
+                worst = fmax(worst, fabs(gps.freq_ppt / 1e6 - ppm));
+                werr = fmax(werr, fabs(clock_err_us(k + 0.9)));
+            }
+        }
+        // 測位が無効な間の、大きくずれた 1PPS では何も変わらない
+        int32_t f = gps.freq_ppt;
+        for (; k < 330; k++) { edge(k, 40000.0 * (k - 300)); rmc(k, 'V'); }
+        assert(gps.freq_ppt == f);
+        double hold = clock_err_us(359);
+        assert(gps_state((uint64_t)(local_ns(359) / 1000)) == 2);
+        assert(gps_state((uint64_t)(local_ns(361) / 1000)) == 0);
+        // 復帰後の単発の雑音と、1 秒ずれた対応は捨てる
+        edge(330, noise(20)); rmc(330, 'A');
+        f = gps.freq_ppt;
+        edge(331, 50000); rmc(331, 'A');
+        assert(gps.ref_unix == UNIX0 + 330 && gps.freq_ppt == f);
+        edge(332, noise(20)); rmc(333, 'A');
+        assert(gps.ref_unix == UNIX0 + 330);
+        edge(334, noise(20)); rmc(334, 'A');
+        assert(gps.ref_unix == UNIX0 + 334 && gps.rejects == 0);
+        // 1PPS の位置が本当に変わったときは、3 回目で受け入れる
+        for (k = 335; k < 338; k++) { edge(k, 300000); rmc(k, 'A'); }
+        assert(gps.ref_unix == UNIX0 + 337 && gps.fit_n == 1);
+        printf("%+6.2f ppm: worst fit error %.2f ppb, clock %.2f us, 59 s holdover %.2f us\n",
+               ppm, worst * 1000, werr, hold);
+        assert(worst < 0.005 && werr < 1.6 && fabs(hold) < 2);
+    }
+    puts("gps ok");
+    return 0;
+}
