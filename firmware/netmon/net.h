@@ -31,7 +31,7 @@
 #define NTP_PER_HOUR    20              // NTP の 1 時間あたりの上限 (手動同期を含む)
 
 // ---- 設定。環境に合わせて変更する ----
-#define HOSTNAME        "shibaki"
+#define HOSTNAME        "SHIBAKI"
 #define NTP_SERVER      "ntp.nict.jp"
 // 同期の周期 [秒]。NICT の上限 (平均 1 時間 20 回) を守るため 180 未満にしないこと
 #define NTP_INTERVAL_S  256
