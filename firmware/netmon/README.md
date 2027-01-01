@@ -35,6 +35,10 @@ SHIBAKI Board の SFP0 で 100BASE-FX を送受信するサンプルです。専
 | GND | 7 |
 | VCC | 10 (3.3V) |
 
+![GPS モジュールの接続例](doc/netmon_photo.jpg)
+
+GPS モジュール（u-blox NEO-7M）を載せた例です。
+
 GPS の通信速度は 9600 / 19200 / 38400 / 57600 / 115200bps を自動判別します。
 
 SFP の I2C は、[既知のバグ](../../doc/Rev1.0_Jumper.png)のジャンパ改修に対応しています。応答がない場合は逆の並びも試します。
