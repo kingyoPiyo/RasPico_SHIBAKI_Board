@@ -125,9 +125,9 @@ int main(void) {
     for (int i = 0; i < 48; i++) gps_sat_update("PLAB"[i % 4], i + 100, 80, 300, 40, 2900000);
     ui.sfp.present = ui.sfp.ddm = 1;
     memset(ui.sfp.vendor, '"', 16); memset(ui.sfp.pn, 'W', 16); memset(ui.sfp.sn, 'W', 16);
-    for (const char *p = " abcdefg"; *p; p++) {
+    for (const char *p = " abcdefgh"; *p; p++) {
         char o[WEB_MAX]; int json, len = web_page(p, *p != ' ', o, sizeof o, &json);
-        assert(*p == 'g' ? len < 0 : len > 0 && len <= WEB_MAX);
+        assert(*p == 'h' ? len < 0 : len > 0 && len <= WEB_MAX);
         if (len > 0 && json) assert(!memcmp(o + len - 3, "]]}", 3));
     }
     memset(gps.sat, 0, sizeof gps.sat);

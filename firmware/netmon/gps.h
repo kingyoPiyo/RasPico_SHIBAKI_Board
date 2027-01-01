@@ -1,4 +1,4 @@
-// GPS: NMEA の解析と、1PPS に合わせた時計
+// GPS: NMEA と UBX の解析と、1PPS に合わせた時計
 //
 // 時刻の決め方
 //   1PPS の立ち上がり = 秒のちょうど変わり目。その秒が何時何分何秒かは、直後に届く
@@ -11,6 +11,7 @@
 //
 // 時刻は起動からの値で受け取る (1PPS は ns、その他は us)。ハードウェアには依存しない。
 #pragma once
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,7 @@
 #define GPS_HOLDOVER_US 60000000ull     // 1PPS が途切れても、この時間は時刻を出し続ける
 #define GPS_FIT_S       64              // ずれの計算に使う長さ [秒]
 #define GPS_MAX_SATS    48              // 覚えておく衛星の数
+#define GPS_INFO_AGE_US 5000000ull      // 位置や精度は、この時間更新がなければ無効とみなす
 #define GPS_SAT_AGE_US  5000000ull      // この時間報告がない衛星は一覧から外す
 
 typedef struct {
@@ -25,6 +27,7 @@ typedef struct {
     uint8_t prn, el, snr;               // 番号, 仰角 [度], 信号強度 [dB-Hz]
     uint16_t az;                        // 方位角 [度]
     uint64_t seen;                      // 最後に報告された時刻
+    uint64_t used;                      // 最後に測位に使われた時刻
 } gps_sat_t;
 
 typedef struct {
@@ -32,6 +35,12 @@ typedef struct {
     int64_t ref_unix;                   // ref_ns の 1PPS が示す UNIX 時刻 [秒]
     int64_t ref_ns;                     // 時計の基準にしている 1PPS の時刻 (0 = なし)
     uint64_t last_nmea;
+    // 受信の状態 (gps_rx)
+    uint64_t last_ok;                   // 正しい NMEA 文か UBX メッセージを最後に受けた時刻
+    uint64_t last_byte;                 // 最後に何か 1 バイト届いた時刻
+    int baud;                           // 今の UART の通信速度 [bps] (main.c が設定)
+    uint32_t junk;                      // その後に届いたバイト数
+    int hold;                           // 1 = 時計の合わせ直しを止める (設定の変更中)
     // 水晶のずれ
     int32_t freq_ppt;                   // ずれ [1e-12]。プラスは Pico の時計が進んでいる
     int freq_ok;                        // freq_ppt が使える
@@ -44,6 +53,14 @@ typedef struct {
     uint32_t pps_count, sentences;
     uint32_t interval_ns;               // 直近の 1PPS の間隔 (平滑化なし) [ns]
     int quality, hdop10;                // GGA 文の測位品質と HDOP (10 倍した値)
+    // 測位結果。xxx_at は更新した時刻で、gps_fresh() で有効か調べる
+    uint64_t pos_at, dop_at, acc_at, ttff_at;
+    int32_t lat, lon;                   // 緯度, 経度 [1e-7 度]
+    int32_t alt_mm, msl_mm;             // 高度 [mm]: 楕円体から, 平均海面から
+    int mode;                           // 1 = 測位なし, 2 = 2D, 3 = 3D
+    int pdop10;                         // PDOP (10 倍した値)
+    uint32_t acc2_mm, acc3_mm;          // 精度の推定値 [mm]: 水平, 3 次元
+    uint32_t ttff_ms;                   // 起動から測位できるまでの時間
     gps_sat_t sat[GPS_MAX_SATS];
 } gps_t;
 
@@ -93,6 +110,9 @@ static int64_t gps_real_ns(int64_t d) {
 
 // 測位が有効な 1PPS (時刻 ns, UNIX 時刻 sec) を時計に反映する
 static void gps_edge(int64_t sec, int64_t ns) {
+    // 設定の変更中は RMC が 1 秒以上遅れて、隣の秒の 1PPS と組になることがある。
+    // 誤った時刻に合わせないよう、今の時計と合うものだけを使う。
+    if (gps.hold && !gps.ref_ns) return;
     if (gps.ref_ns) {
         int64_t dt = sec - gps.ref_unix;
         if (dt == 0) return;                            // 同じ秒の RMC が 2 回来た
@@ -102,7 +122,7 @@ static void gps_edge(int64_t sec, int64_t ns) {
         if (dt < 0 || e > limit || e < -limit) {
             // 雑音や、秒の対応の誤りとみなして捨てる。3 回続いたら最初から測り直す
             gps.reject_total++;
-            if (++gps.rejects < 3) return;
+            if (gps.hold || ++gps.rejects < 3) return;
             gps.fit_n = gps.fit_pos = 0;
             gps.freq_ok = 0;
             e = 0;
@@ -132,7 +152,7 @@ static void gps_sat_update(char sys, int prn, int el, int az, int snr, uint64_t 
         if (s->sys == sys && s->prn == prn) { slot = s; break; }
         if (s->seen < old->seen) old = s;
     }
-    if (!slot) { slot = old; slot->snr = 0; slot->seen = 0; }
+    if (!slot) { slot = old; slot->snr = 0; slot->seen = slot->used = 0; }
     // 同じ衛星が複数の周波数で報告されるときは、強い方を残す
     if (slot->seen && now - slot->seen < 500000 && snr < slot->snr) snr = slot->snr;
     slot->sys = sys; slot->prn = prn; slot->el = el; slot->az = az; slot->snr = snr;
@@ -182,8 +202,32 @@ static int hexval(char c) {
 // 数字 2 文字を数値に
 static int two(const char *s) { return (s[0] - '0') * 10 + s[1] - '0'; }
 
+// at に更新された値が今も有効なら 1
+static int gps_fresh(uint64_t at, uint64_t now) { return at && now - at < GPS_INFO_AGE_US; }
+
+// 小数の文字列を、小数点以下 digits 桁の整数にする ("12.34", 3 -> 12340)
+static int64_t gps_fixed(const char *s, int digits) {
+    int neg = *s == '-', dot = 0;
+    int64_t v = 0;
+    for (s += neg; *s && (!dot || digits); s++) {
+        if (*s == '.' && !dot) { dot = 1; continue; }
+        if (*s < '0' || *s > '9') break;
+        v = v * 10 + *s - '0';
+        digits -= dot;
+    }
+    while (digits-- > 0) v *= 10;
+    return neg ? -v : v;
+}
+
+// 度と分をつなげた "ddmm.mmmm" を 1e-7 度の単位に直す。neg は南緯・西経
+static int32_t gps_degrees(const char *s, int neg) {
+    int64_t v = gps_fixed(s, 7), deg = v / 1000000000;
+    v = deg * 10000000 + (v % 1000000000 + 30) / 60;
+    return neg ? -v : v;
+}
+
 // NMEA の 1 行 (改行なし) を処理する。s は書き換えられる。正しい文なら 1 を返す。
-// 他の文を使いたいときは、GGA / GSV / RMC と同じように f[] を見る処理を追加する。
+// 他の文を使いたいときは、GGA / GSA / RMC と同じように f[] を見る処理を追加する。
 // f[0] が "$GPRMC" のような文の名前、f[1] 以降がカンマ区切りの各項目。
 static int gps_sentence(char *s, uint64_t now) {
     if (s[0] != '$') return 0;
@@ -193,6 +237,8 @@ static int gps_sentence(char *s, uint64_t now) {
     while (*p && *p != '*') sum ^= *p++;
     if (*p != '*' || !p[1] || !p[2] || hexval(p[1]) * 16 + hexval(p[2]) != sum) return 0;
     *p = 0;
+    gps.last_ok = now;
+    gps.junk = 0;
     // カンマで分割する
     char *f[24];
     int n = 0;
@@ -209,6 +255,34 @@ static int gps_sentence(char *s, uint64_t now) {
         gps.sats = atoi(f[7]);
         char *dot = strchr(f[8], '.');
         gps.hdop10 = atoi(f[8]) * 10 + (dot && dot[1] ? dot[1] - '0' : 0);
+        if (n > 11 && gps.quality && *f[2] && *f[4]) {
+            gps.lat = gps_degrees(f[2], *f[3] == 'S');
+            gps.lon = gps_degrees(f[4], *f[5] == 'W');
+            gps.msl_mm = gps_fixed(f[9], 3);
+            gps.alt_mm = gps.msl_mm + gps_fixed(f[11], 3);      // ジオイド高を足す
+            gps.pos_at = now;
+        } else {
+            gps.pos_at = 0;
+        }
+    }
+    if (!strcmp(f[0] + 3, "GSA") && n > 17) {
+        gps.mode = atoi(f[2]);
+        gps.pdop10 = gps_fixed(f[15], 1);
+        gps.dop_at = now;
+        // f[3] - f[14] は測位に使った衛星。系統は f[18] (新しい形式) か番号から決める
+        int id = n > 18 ? atoi(f[18]) : 0;
+        for (int i = 3; i < 15; i++) {
+            int prn = atoi(f[i]);
+            char sys = id >= 1 && id <= 5 ? "PLABQ"[id - 1] : prn > 64 && prn < 97 ? 'L' : 'P';
+            for (int k = 0; prn && k < GPS_MAX_SATS; k++)
+                if (gps.sat[k].sys == sys && gps.sat[k].prn == prn) gps.sat[k].used = now;
+        }
+    }
+    if (!strcmp(f[0] + 3, "GST") && n > 8 && *f[6] && *f[7] && *f[8]) {
+        float a = gps_fixed(f[6], 3), b = gps_fixed(f[7], 3), c = gps_fixed(f[8], 3);
+        gps.acc2_mm = sqrtf(a * a + b * b);
+        gps.acc3_mm = sqrtf(a * a + b * b + c * c);
+        gps.acc_at = now;
     }
     if (!strcmp(f[0] + 3, "GSV")) {
         char sys = f[0][2];                     // 衛星の系統: GP GL GA GB/BD GQ
@@ -228,4 +302,92 @@ static int gps_sentence(char *s, uint64_t now) {
         }
     }
     return 1;
+}
+
+static uint32_t le32(const uint8_t *p) {
+    return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+// 正しく受信した UBX メッセージの中身を使う。NMEA の標準の文にはない精度と TTFF だけを読む。
+// p は本体。len が大きいときは、先頭の UBX_KEEP バイトだけが入っている。
+#define UBX_KEEP 64
+static void gps_ubx_msg(int class, int id, const uint8_t *p, int len, uint64_t now) {
+    if (class != 1) return;                             // NAV だけを使う
+    const uint8_t *h = id == 2 && len >= 28 ? p + 20    // NAV-POSLLH
+                     : id == 7 && len >= 84 ? p + 40    // NAV-PVT
+                     : 0;
+    if (h) {                                            // 水平と垂直の精度 [mm]
+        float a = le32(h), b = le32(h + 4);
+        // 測位できていないときは非常に大きい値になる。100km 以上は無効とみなす
+        gps.acc_at = a < 1e8f && b < 1e8f ? now : 0;
+        if (gps.acc_at) { gps.acc2_mm = a; gps.acc3_mm = sqrtf(a * a + b * b); }
+    }
+    if (id == 3 && len >= 16) {                         // NAV-STATUS
+        gps.ttff_ms = le32(p + 8);
+        gps.ttff_at = gps.ttff_ms ? now : 0;
+    }
+}
+
+// u-blox 独自のバイナリ形式 (UBX) のメッセージを見分ける。
+//   B5 62 class id 長さ(2) 本体 チェックサム(2)
+// 出力が UBX だけに変更されても、通信速度が合っていると判断するためにも必要。
+// 正しいメッセージの最後のバイトで 1 を返す。
+static int gps_ubx(uint8_t c, uint64_t now) {
+    static int pos, len, n;
+    static uint8_t a, b, class, id, body[UBX_KEEP];
+    if (pos == 0) { pos = c == 0xB5; return 0; }
+    if (pos == 1) { pos = c == 0x62 ? 2 : c == 0xB5; a = b = 0; return 0; }
+    if (pos < 6) {                                      // class, id, 長さ
+        a += c; b += a;
+        if (pos == 2) class = c;
+        if (pos == 3) id = c;
+        if (pos == 4) len = c;
+        if (pos == 5 && (len |= c << 8) > 4096) { pos = 0; return 0; }
+        n = 0;
+        pos++;
+        return 0;
+    }
+    if (pos == 6 && n < len) {
+        if (n < UBX_KEEP) body[n] = c;
+        n++; a += c; b += a;
+        return 0;
+    }
+    if (pos == 6) { pos = c == a ? 7 : 0; return 0; }
+    pos = 0;
+    if (c != b) return 0;
+    gps_ubx_msg(class, id, body, len, now);
+    return 1;
+}
+
+// UART から 1 バイト受信するたびに呼ぶ
+static void gps_rx(uint8_t c, uint64_t now) {
+    static char line[96];
+    static int len;
+    gps.junk++;
+    gps.last_byte = now;
+    if (gps_ubx(c, now)) {
+        gps.last_ok = now;
+        gps.junk = 0;
+    }
+    if (c == '$') len = 0;
+    if (c == '\r' || c == '\n') {
+        line[len] = 0;
+        if (len) gps_sentence(line, now);
+        len = 0;
+    } else if (len < (int)sizeof line - 1) {
+        line[len++] = c;
+    }
+}
+
+// UART の状態: 2 = 正しく受信中, 1 = 何か届くが読めない (通信速度を探している), 0 = 無音
+static int gps_uart_state(uint64_t now) {
+    if (gps.last_ok && now - gps.last_ok < 3000000) return 2;
+    return gps.last_byte && now - gps.last_byte < 3000000;
+}
+
+// 通信速度が合っていないようなら 1。
+// 何も届かないだけのときは 0 にする。出力をすべて止めた GPS にも、今の速度で
+// 設定を送れるようにするため。
+static int gps_baud_wrong(uint64_t now, uint64_t limit_us) {
+    return gps.junk >= 32 && now - gps.last_ok > limit_us;
 }

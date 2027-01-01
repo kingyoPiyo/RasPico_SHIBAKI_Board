@@ -1,7 +1,7 @@
 // 小さな IPv4 プロトコル処理
 //
 // 対応: ARP, ICMP Echo, DHCP クライアント, DNS (A レコード), NTP クライアント,
-//       NTP サーバ (GPS), 1 ページだけの HTTP サーバ
+//       NTP サーバ (GPS), 1 ページだけの HTTP サーバ, GPS の TCP 中継 (gps_tcp.h)
 //
 // 使い方 (main.c から呼ぶ関数)
 //   net_link_up()  リンクがつながったとき
@@ -473,20 +473,13 @@ static int (*web_body)(const char *path, int len, char *buf, int size, int *json
 // 付きの要求を許さない)。
 static int web_action(const char *p, int n) {
     static const char key[] = "\r\nx-reset:";
-    if (n < 8 || memcmp(p, "POST /", 6) || (p[6] != 'r' && p[6] != 'x') || p[7] != ' ') return 0;
+    if (n < 8 || memcmp(p, "POST /", 6) || !p[6] || !strchr("rxwl", p[6]) || p[7] != ' ') return 0;
     for (int i = 8, k = 0; i < n; i++) {
         char c = p[i] >= 'A' && p[i] <= 'Z' ? p[i] + 32 : p[i];
         k = c == key[k] ? k + 1 : c == key[0];
         if (!key[k]) return p[6];
     }
     return 0;
-}
-
-// カウンタを 0 に戻す。NICT への要求回数 (hist) は制限を守るために残す。
-static void net_reset_counters(void) {
-    net.ntp_served = net.ntp_last_client = net.web_served = 0;
-    memset(net.clients, 0, sizeof net.clients);
-    gps.pps_count = gps.sentences = gps.reject_total = 0;
 }
 
 // TCP のチェックサム (IP アドレスなどを含めて計算する)
@@ -498,18 +491,45 @@ static uint16_t tcp_checksum(const uint8_t *ip, const uint8_t *tcp, int len) {
     return ~s;
 }
 
+// TCP セグメントを完成させる。hlen は TCP ヘッダの長さ (オプション込み)。
+// win は受け取れるデータの残り容量。オプションとデータ (len バイト) は、先に tx + 54 から書いておくこと。
+static int tcp_send(uint8_t *tx, const uint8_t *dmac, uint32_t dip, uint16_t sport, uint16_t dport,
+                    uint32_t seq, uint32_t ack, int flags, int win, int hlen, int len) {
+    uint8_t *ip = tx + 14, *t = tx + 34;
+    eth_header(tx, dmac, 0x0800);
+    memset(ip, 0, 40);
+    ip[0] = 0x45; put16(ip + 2, 20 + hlen + len); ip[8] = 64; ip[9] = 6;
+    put32(ip + 12, net.ip); put32(ip + 16, dip);
+    put16(ip + 10, ip_checksum(ip, 20));
+    put16(t, sport); put16(t + 2, dport);
+    put32(t + 4, seq); put32(t + 8, ack);
+    t[12] = hlen / 4 << 4; t[13] = flags; put16(t + 14, win);
+    put16(t + 16, tcp_checksum(ip, t, hlen + len));
+    return pad60(tx, 34 + hlen + len);
+}
+
+#include "gps_tcp.h"
+
+// カウンタを 0 に戻す。NICT への要求回数 (hist) は制限を守るために残す。
+static void net_reset_counters(void) {
+    net.ntp_served = net.ntp_last_client = net.web_served = 0;
+    memset(net.clients, 0, sizeof net.clients);
+    gps.pps_count = gps.sentences = gps.reject_total = 0;
+    gt.sent = gt.dropped = gt.ignored = gt.written = 0;
+}
+
 // 接続の状態を持たない簡易 TCP。応答は、届いたセグメントの内容だけから作る。
 //   SYN -> SYN+ACK,  "GET " / "POST " -> 応答全体 + FIN,  FIN -> ACK
 // 1 応答は 1 セグメントに収める (大きな画面は web.h のように分割して取得させる)。
 // パケットが失われたら相手の再送に任せる。
-// 大きなページや双方向の通信には使えない (lwIP などが必要)。
+// 大きなページや双方向の通信には使えない (つなぎっぱなしの通信は gps_tcp.h を参照)。
 static int tcp_input(const uint8_t *rx, const uint8_t *h, int len, uint32_t src, uint8_t *tx,
                      uint64_t now_us) {
     if (len < 20 || be16(h + 2) != 80) return 0;
     int off = (h[12] >> 4) * 4, flags = h[13], dlen = len - off;
     if (off < 20 || dlen < 0 || (flags & 0x04)) return 0;          // RST
     uint32_t seq = be32(h + 4), ack = be32(h + 8);
-    uint8_t *ip = tx + 14, *t = tx + 34;
+    uint8_t *t = tx + 34;
     int tlen = 20, plen = 0, oflags = 0x10;
     // 相手が次に期待する番号から送り、受け取った分まで確認応答する
     uint32_t oseq = ack, oack = seq + dlen + (flags & 1);
@@ -527,6 +547,9 @@ static int tcp_input(const uint8_t *rx, const uint8_t *h, int len, uint32_t src,
         if (action == 'r') {
             net.reset_req = 1;                                      // 実行は main.c
             n = 0;
+        } else if (action == 'w' || action == 'l') {
+            refused = !gt_allow(action == 'w', now_us / 1000);      // 接続がなければ断る
+            n = 0;
         } else if (action == 'x') {
             // 起動直後は断る。応答が届かずブラウザが要求を再送してきたとき、
             // 再起動を繰り返してしまうのを防ぐ (NICT への要求の増えすぎも防ぐ)。
@@ -542,7 +565,7 @@ static int tcp_input(const uint8_t *rx, const uint8_t *h, int len, uint32_t src,
                         "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
                         "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
                         refused ? "503 Busy" : found ? "200 OK" : "404 Not Found",
-                        json ? "application/json" : "text/html", n);
+                        json == 2 ? "text/javascript" : json ? "application/json" : "text/html", n);
         memcpy(t + 20 + plen, body, n);
         plen += n;
         oflags = 0x19;                                              // FIN PSH ACK
@@ -550,21 +573,13 @@ static int tcp_input(const uint8_t *rx, const uint8_t *h, int len, uint32_t src,
     } else if (!dlen && !(flags & 1)) {
         return 0;                                                   // ACK だけなら応答不要
     }
-    eth_header(tx, rx + 6, 0x0800);
-    memset(ip, 0, 20);
-    ip[0] = 0x45; put16(ip + 2, 20 + tlen + plen); ip[8] = 64; ip[9] = 6;
-    put32(ip + 12, net.ip); put32(ip + 16, src);
-    put16(ip + 10, ip_checksum(ip, 20));
-    put16(t, 80); put16(t + 2, be16(h));
-    put32(t + 4, oseq); put32(t + 8, oack);
-    t[12] = tlen / 4 << 4; t[13] = oflags; put16(t + 14, 8192);
-    put16(t + 16, tcp_checksum(ip, t, tlen + plen));
-    return pad60(tx, 34 + tlen + plen);
+    return tcp_send(tx, rx + 6, src, 80, be16(h), oseq, oack, oflags, 8192, tlen, plen);
 }
 
 // ---------------------------------------------------------------- main.c から呼ぶ関数
 // リンクがつながった: 乱数を混ぜ直し、DHCP を最初から始める
 static void net_link_up(uint64_t now_ms) {
+    gt_close("link down");
     net.rnd ^= (uint32_t)now_ms * 2654435761u;
     if (!net.rnd) net.rnd = 1;
     dhcp_restart(now_ms);
@@ -574,7 +589,8 @@ static void net_link_up(uint64_t now_ms) {
 static int net_poll(uint64_t now_us, uint8_t *tx) {
     uint64_t now = now_us / 1000;
     int n = dhcp_poll(now, tx);
-    return n ? n : time_poll(now, now_us, tx);
+    if (!n) n = time_poll(now, now_us, tx);
+    return n ? n : gt_poll(now, tx);
 }
 
 // NTP 応答に送信時刻を書く。フレームは net.tx_at_us ちょうどに送ること。
@@ -642,7 +658,9 @@ static int net_handle(const uint8_t *rx, int len, uint8_t *tx, int *type, uint64
     }
     if (ip[9] == 6) {                                                   // TCP
         if (memcmp(rx, my_mac, 6) || !net.ip || dst != net.ip) return 0;
-        int n = tcp_input(rx, l4, total - ihl, src, tx, rx_us);
+        int n = GPS_TCP_PORT && be16(l4 + 2) == GPS_TCP_PORT
+            ? gt_input(rx, l4, total - ihl, src, tx, now)
+            : tcp_input(rx, l4, total - ihl, src, tx, rx_us);
         if (n) *type = 4;
         return n;
     }

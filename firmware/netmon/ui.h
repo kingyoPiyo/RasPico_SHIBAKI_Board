@@ -56,6 +56,13 @@ static const char *ui_sys(char c) {
          : c == 'Q' ? "QZS" : "???";
 }
 
+// GPS の UART の状態と通信速度
+static const char *ui_uart(char *d, size_t size, uint64_t now_us) {
+    static const char *const fmt[] = { "no data (%d bps)", "searching (%d bps)", "%d bps" };
+    snprintf(d, size, fmt[gps_uart_state(now_us)], gps.baud);
+    return d;
+}
+
 // 水晶のずれを "+0.621 ppm" の形にする
 static void ui_xtal(char *d, size_t size) {
     int p = gps_xtal_ppb();
@@ -221,9 +228,10 @@ static int ui_gps_line(int n, char *o, size_t size, uint64_t now_us) {
         if (clock_get(now_us, &u)) { time_str(d, sizeof d, u); d[19] = 0; }
         snprintf(t, sizeof t, C_HEAD "TIME " C_END "  %s JST", d);
     } else if (n == 2) {
-        snprintf(t, sizeof t, C_HEAD "STATE" C_END "  %s  PPS %u  NMEA %u",
+        char b[32];
+        snprintf(t, sizeof t, C_HEAD "STATE" C_END "  %s  PPS %u  NMEA %u  UART %s",
                  st == 1 ? "LOCKED" : st == 2 ? "HOLDOVER" : "NO LOCK",
-                 (unsigned)gps.pps_count, (unsigned)gps.sentences);
+                 (unsigned)gps.pps_count, (unsigned)gps.sentences, ui_uart(b, sizeof b, now_us));
     } else if (n == 3) {
         char x[24];
         ui_xtal(x, sizeof x);
@@ -233,6 +241,14 @@ static int ui_gps_line(int n, char *o, size_t size, uint64_t now_us) {
     } else if (n == 4) {
         snprintf(t, sizeof t, C_HEAD "FIX  " C_END "  quality %d  used %d  in view %d  HDOP %d.%d",
                  gps.quality, gps.sats, count, gps.hdop10 / 10, gps.hdop10 % 10);
+    } else if (n == 5) {
+        if (gt.st == GT_OPEN)
+            snprintf(t, sizeof t, C_HEAD "TCP  " C_END "  port %d  %s  sent %u  dropped %u  %s %u",
+                     GPS_TCP_PORT, ip_str(gt.ip), (unsigned)gt.sent, (unsigned)gt.dropped,
+                     gt.allow ? "WRITE" : "read only", (unsigned)gt.written);
+        else
+            snprintf(t, sizeof t, C_HEAD "TCP  " C_END "  port %d  %s", GPS_TCP_PORT,
+                     GPS_TCP_PORT ? "waiting" : "disabled");
     } else if (n == 6) {
         snprintf(t, sizeof t, "SYS PRN EL  AZ SNR             SYS PRN EL  AZ SNR");
     } else if (n >= 7 && n < 22) {

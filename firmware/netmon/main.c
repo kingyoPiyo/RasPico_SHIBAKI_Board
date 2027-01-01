@@ -11,6 +11,7 @@
 //   コア1 は SFP の I2C 読み出しだけを行う (sfp_i2c.h)。
 //
 // GPS の接続: TXD -> GPIO17 (J7-6), 1PPS -> GPIO18 (J7-4), GND J7-7, 3V3 J7-10
+//             RXD <- GPIO16 (J7-8)。u-center から設定を変えるときだけ必要
 // USB シリアルのキー: 's' = 今すぐ NTP 同期, 'g' = GPS ページ切り替え
 //
 // 改造するときの注意
@@ -47,6 +48,7 @@ static void log_add(const char *fmt, ...);
 #define PIN_TXD     11
 #define PIN_RXLOS   15
 #define PIN_TXFLT   14
+#define PIN_GPS_TX  16                      // GPS の RXD へ。書き込みを許可中だけ出力
 #define PIN_GPS_RX  17
 #define PIN_GPS_PPS 18
 #define PIN_LED_PPS 22                      // 基板 LED1: 1PPS (時刻同期中)
@@ -258,37 +260,49 @@ static void pps_task(uint64_t now_us) {
 // GPS の処理。メインループから毎回呼ぶ。
 // 1PPS の反映、NMEA の受信、通信速度の自動判別を行う。
 static void gps_task(void) {
-    static char line[96];
-    static int len;
-    static const uint32_t bauds[] = { 9600, 38400, 115200 };
-    static int baud;
-    static uint64_t changed;
+    static const uint32_t bauds[] = { 9600, 38400, 115200, 57600, 19200 };
+    static int baud, tx_on;
+    static uint64_t changed, hold_until;
 
     // RMC は直前の 1PPS と組にするので、必ず UART より先に 1PPS を読む
     int64_t edge;
     while (pps_read(&edge)) gps_pps(edge);
 
     while (uart_is_readable(uart0)) {
-        char c = uart_getc(uart0);
-        if (c == '$') len = 0;
-        if (c == '\r' || c == '\n') {
-            line[len] = 0;
-            if (len) gps_sentence(line, time_us_64());
-            len = 0;
-        } else if (len < (int)sizeof line - 1) {
-            line[len++] = c;
-        }
+        uint8_t c = uart_getc(uart0);
+        gt_put(c, time_us_64() / 1000);     // TCP で中継する (gps_tcp.h)
+        gps_rx(c, time_us_64());
     }
-    // 正しい文がしばらく来なければ、次の通信速度を試す。
-    // 時刻は必ず解析の「後」に取ること。last_nmea より古い時刻を使うと、
+    // 正しいデータがしばらく来なければ、次の通信速度を試す。
+    // 時刻は必ず解析の「後」に取ること。last_ok より古い時刻を使うと、
     // 符号なしの引き算が桁あふれして、受信中でも速度が切り替わってしまう。
     uint64_t t = time_us_64();
-    uint64_t limit = gps.sentences ? 10000000 : 3000000;
-    if (t - gps.last_nmea > limit && t - changed > 3000000) {
+    uint64_t limit = gps.sentences && !gt.allow ? 10000000 : 3000000;
+    if (gps_baud_wrong(t, limit) && t - changed > 3000000) {
         changed = t;
-        baud = (baud + 1) % 3;
+        baud = (baud + 1) % 5;
         uart_set_baudrate(uart0, bauds[baud]);
+        gps.baud = bauds[baud];
+        gps.junk = 0;
     }
+
+    // u-center から届いた設定を GPS に送る (Web 画面で許可されている間だけ)。
+    // 許可がない間はピンを出力にしないので、GPS には何も届かない。
+    if (gt.allow) {
+        hold_until = t + 5000000;
+        if (!tx_on) {
+            tx_on = 1;
+            gpio_set_function(PIN_GPS_TX, GPIO_FUNC_UART);
+        }
+        uint8_t c;
+        // 速度を探している間は送らずに待つ
+        while (!gps_baud_wrong(t, 2000000) && uart_is_writable(uart0) && gt_get(&c))
+            uart_get_hw(uart0)->dr = c;
+    } else if (tx_on && !(uart_get_hw(uart0)->fr & UART_UARTFR_BUSY_BITS)) {
+        tx_on = 0;
+        gpio_set_function(PIN_GPS_TX, GPIO_FUNC_SIO);           // 入力 (プルアップ) に戻す
+    }
+    gps.hold = t < hold_until;
 }
 
 // グラフ用の履歴を 1 つ進め、最後に新しい値を入れる
@@ -354,8 +368,11 @@ int main(void) {
 
     // GPS の UART と 1PPS
     uart_init(uart0, 9600);
+    gps.baud = 9600;
     gpio_set_function(PIN_GPS_RX, GPIO_FUNC_UART);
     gpio_pull_up(PIN_GPS_RX);
+    gpio_init(PIN_GPS_TX);                  // 許可されるまでは入力 (プルアップ) のまま
+    gpio_pull_up(PIN_GPS_TX);
     gpio_init(PIN_GPS_PPS);
     gpio_pull_down(PIN_GPS_PPS);
     pps_start(PIN_GPS_PPS);
