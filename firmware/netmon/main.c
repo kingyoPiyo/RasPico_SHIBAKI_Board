@@ -357,13 +357,14 @@ int main(void) {
     uint64_t next_poll = 0, next_key = 0, next_clock = 0, shown_sec = 0;
     uint32_t rx_frames = 0, tx_prev = 0;
     bool connected = false;
-    uint32_t ntp_hist[60] = {0};
+    static uint32_t ntp_hist[60];
     int ntp_pos = 0;
     uint64_t count_from = 0;                    // カウンタを数え始めた時刻
     uint32_t last = time_us_32();
     absolute_time_t next = make_timeout_time_ms(1000), led_off = get_absolute_time();
     absolute_time_t err_off = get_absolute_time();
     uint32_t seen_bad = 0, seen_dhcp = 0;
+    uint64_t seen_sync = 0;
     sfp_start();                            // コア1 で動く
 
     // GPS の UART と 1PPS
@@ -485,7 +486,9 @@ int main(void) {
             }
         }
 
-        if (net.new_sync || net.acks != seen_dhcp) {    // NTP / DHCP の返事が来た
+        // NTP / DHCP の返事が来た (new_sync は画面を描くまで残るので、ここでは使わない)
+        if (net.sync_local != seen_sync || net.acks != seen_dhcp) {
+            seen_sync = net.sync_local;
             seen_dhcp = net.acks;
             gpio_put(PIN_LED_ACK, 1);
             led_off = make_timeout_time_ms(50);

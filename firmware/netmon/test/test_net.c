@@ -64,6 +64,9 @@ int main(void) {
     char s[32]; time_str(s, sizeof s, 2010000); printf("%s\n", s);
     assert(net_poll(3000000, tx) == 0);                         // 周期が来るまで送らない
     assert(net_poll(2000000 + 256000000ull, tx) == 60);         // 次の周期
+    // 応答がなければ 180 秒後に再試行する (次の周期までは待たない)
+    net.tm = TM_NTP; net.tm_timeout = 2000000; net.ntp_next = 9000000;
+    assert(!time_poll(2000000, 0, tx) && net.tm == TM_IDLE && net.ntp_next == 2000000 + 180000);
     // ARP + ping
     memset(rx, 0, 100); eth_header(rx, BCAST, 0x806); memcpy(rx+6, smac, 6);
     uint8_t *a = rx+14; put16(a,1); put16(a+2,0x800); a[4]=6; a[5]=4; put16(a+6,1);

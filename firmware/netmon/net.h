@@ -35,6 +35,7 @@
 #define NTP_SERVER      "ntp.nict.jp"
 // 同期の周期 [秒]。NICT の上限 (平均 1 時間 20 回) を守るため 180 未満にしないこと
 #define NTP_INTERVAL_S  256
+#define NTP_RETRY_S     180             // 応答がなかったとき、次に試すまでの時間 [秒]
 #define FALLBACK_MS     60000           // この時間 DHCP の応答がなければ FALLBACK_IP を使う [ms]
 
 // MAC アドレス。先頭の 0x02 は「自分で決めたアドレス」の印。
@@ -382,7 +383,8 @@ static int time_poll(uint64_t now, uint64_t now_us, uint8_t *tx) {
     if (net.dh == DH_DISCOVER || net.dh == DH_REQUEST || !net.dns) return 0;
     if (net.tm != TM_IDLE) {
         if (now >= net.tm_timeout) {                // 応答なし: 後でやり直す
-            if (net.tm != TM_NTP) net.ntp_next = now + 16000;
+            // 要求を送った後なら、回数制限 (1 時間 20 回) を守れる間隔を空ける
+            net.ntp_next = now + (net.tm == TM_NTP ? NTP_RETRY_S * 1000 : 16000);
             net.tm = TM_IDLE;
         }
         return 0;

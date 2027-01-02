@@ -25,7 +25,8 @@ target_link_libraries(${target_name} PRIVATE
     )
 
 target_compile_options(${target_name} PRIVATE -O3)
-target_compile_definitions(${target_name} PRIVATE PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000)
+target_compile_definitions(${target_name} PRIVATE PICO_STDIO_USB_STDOUT_TIMEOUT_US=1000
+    PICO_STACK_SIZE=0x1000)      # 既定の 2KB では、Web 画面の作成中に余裕がない
 
 # 375MHz 動作でもフラッシュの上限を超えないよう、フラッシュのクロックを 1/4 にする
 pico_define_boot_stage2(${target_name}_boot2 ${PICO_DEFAULT_BOOT_STAGE2_FILE})

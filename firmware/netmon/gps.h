@@ -202,6 +202,12 @@ static int hexval(char c) {
 // 数字 2 文字を数値に
 static int two(const char *s) { return (s[0] - '0') * 10 + s[1] - '0'; }
 
+// 先頭の 6 文字がすべて数字なら 1 (時刻や日付の確認用)
+static int digits6(const char *s) {
+    for (int i = 0; i < 6; i++) if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
+
 // at に更新された値が今も有効なら 1
 static int gps_fresh(uint64_t at, uint64_t now) { return at && now - at < GPS_INFO_AGE_US; }
 
@@ -295,7 +301,7 @@ static int gps_sentence(char *s, uint64_t now) {
         gps.fix = f[2][0] == 'A';
         // RMC は直前の 1PPS の時刻を表す。1PPS が最近来ているときだけ組にする
         if (gps.fix && gps.pps_ns && (int64_t)now - gps.pps_ns / 1000 < 950000 &&
-            strlen(f[1]) >= 6 && strlen(f[9]) == 6 &&
+            digits6(f[1]) && digits6(f[9]) && !f[9][6] &&
             (f[1][6] != '.' || atoi(f[1] + 7) == 0)) {
             gps_edge(gps_days(2000 + two(f[9] + 4), two(f[9] + 2), two(f[9])) * 86400 +
                      two(f[1]) * 3600 + two(f[1] + 2) * 60 + two(f[1] + 4), gps.pps_ns);
